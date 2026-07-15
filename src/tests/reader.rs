@@ -1,11 +1,13 @@
 #[cfg(not(windows))]
 use proptest::prelude::*;
+use rand::distributions::Uniform;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{thread_rng, Rng, SeedableRng};
 use roaring::RoaringBitmap;
 
-use crate::distance::{BinaryQuantizedCosine, Cosine};
+use crate::distance::{BinaryQuantizedCosine, Cosine, Distance};
+use crate::node::Item;
 use crate::tests::{create_database, create_database_indices_with_items, rng, DatabaseHandle};
 use crate::{Reader, Writer};
 
@@ -108,6 +110,68 @@ proptest! {
     fn all_items_are_reachable_3_3(n in 1..10000usize){
         all_items_are_reachable::<6,6>(n);
     }
+}
+
+// Recall regression gate: hnsw search results are compared against an exact
+// linear scan over the same (seeded) dataset. Any change to the graph build,
+// the traversal, or the storage format that degrades result quality fails
+// here before it ships.
+#[test]
+fn recall_does_not_regress() {
+    const DIM: usize = 768;
+    const N: usize = 1000;
+    const K: usize = 10;
+    const N_QUERIES: usize = 50;
+    const MIN_RECALL: f64 = 0.95;
+
+    let mut rng = rng();
+    let unif = Uniform::new(-1.0, 1.0);
+
+    let DatabaseHandle { env, database, tempdir: _ } = create_database::<Cosine>();
+    let mut wtxn = env.write_txn().unwrap();
+    let writer = Writer::new(database, 0, DIM);
+
+    let mut vectors = Vec::with_capacity(N);
+    for id in 0..N {
+        let vector: [f32; DIM] = std::array::from_fn(|_| rng.sample(unif));
+        writer.add_item(&mut wtxn, id as u32, &vector).unwrap();
+        vectors.push(vector);
+    }
+    // default ef_construction
+    writer.builder(&mut rng).build::<M, M0>(&mut wtxn).unwrap();
+    wtxn.commit().unwrap();
+
+    let rtxn = env.read_txn().unwrap();
+    let reader = Reader::<Cosine>::open(&rtxn, 0, database).unwrap();
+
+    let mut hits = 0;
+    for _ in 0..N_QUERIES {
+        let query: [f32; DIM] = std::array::from_fn(|_| rng.sample(unif));
+
+        // exact top-k using the same distance implementation as the index
+        let q_item = Item::<Cosine>::new(query.to_vec());
+        let mut exact: Vec<(f32, u32)> = vectors
+            .iter()
+            .enumerate()
+            .map(|(id, v)| {
+                let item = Item::<Cosine>::new(v.to_vec());
+                (Cosine::distance(&q_item, &item), id as u32)
+            })
+            .collect();
+        exact.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        let exact_ids = RoaringBitmap::from_iter(exact[..K].iter().map(|&(_, id)| id));
+
+        let found = reader.nns(K).by_vector(&rtxn, &query).unwrap().into_nns();
+        assert_eq!(found.len(), K);
+        hits += found.iter().filter(|(id, _)| exact_ids.contains(*id)).count();
+    }
+
+    let recall = hits as f64 / (K * N_QUERIES) as f64;
+    eprintln!("mean recall@{K} over {N_QUERIES} queries: {recall:.3}");
+    assert!(
+        recall >= MIN_RECALL,
+        "recall@{K} regressed: got {recall:.3}, expected >= {MIN_RECALL}"
+    );
 }
 
 #[test]

@@ -98,6 +98,113 @@ mod hnsw {
     }
 }
 
+// incremental indexing benchmarks: cost of small update batches against an
+// already-built index. Tracks the O(N)-per-build behaviour of the link
+// maintenance passes (fill_gaps_from_deleted / delete_links_from_db) and the
+// LMDB commit cost they induce.
+mod incremental {
+    use std::cell::Cell;
+
+    use super::*;
+
+    const BASE: usize = 5000;
+    const BATCH: usize = 50; // 1% of BASE
+
+    fn setup_lmdb() -> Env {
+        let temp_dir = tempdir().unwrap();
+        let env = unsafe {
+            EnvOpenOptions::new()
+                .map_size(1024 * 1024 * 1024 * 2) // 2GiB
+                .open(temp_dir)
+        }
+        .unwrap();
+        env
+    }
+
+    fn build_base_index<const DIM: usize>(env: &Env) -> hannoy::Result<Database<Cosine>> {
+        let mut wtxn = env.write_txn().unwrap();
+        let db: Database<Cosine> = env.create_database(&mut wtxn, None)?;
+        let writer: Writer<Cosine> = Writer::new(db, 0, DIM);
+        let mut rng = rng();
+
+        for vec_id in 0..BASE {
+            let mut vec = [0.0; DIM];
+            rng.fill(&mut vec);
+            writer.add_item(&mut wtxn, vec_id as u32, &vec)?;
+        }
+        writer.builder(&mut rng).ef_construction(32).build::<M, M0>(&mut wtxn)?;
+        wtxn.commit().unwrap();
+
+        Ok(db)
+    }
+
+    // insert a 1% batch of new items into a pre-built index, then build + commit
+    #[divan::bench(
+        consts = [768],
+        max_time = 60.0,
+        sample_count = 10,
+        sample_size = 1,
+    )]
+    fn insert_batch_into_built_index<const DIM: usize>(bencher: divan::Bencher) {
+        let env = setup_lmdb();
+        let db = build_base_index::<DIM>(&env).unwrap();
+        let writer: Writer<Cosine> = Writer::new(db, 0, DIM);
+
+        // each sample inserts a fresh range of item ids so batches never overlap
+        let next_id = Cell::new(BASE as u32);
+
+        bencher
+            .with_inputs(|| {
+                let start = next_id.get();
+                next_id.set(start + BATCH as u32);
+                start
+            })
+            .bench_local_values(|start: u32| {
+                let mut rng = rng();
+                let mut wtxn = env.write_txn().unwrap();
+                for i in 0..BATCH as u32 {
+                    let mut vec = [0.0; DIM];
+                    rng.fill(&mut vec);
+                    writer.add_item(&mut wtxn, start + i, &vec).unwrap();
+                }
+                writer.builder(&mut rng).ef_construction(32).build::<M, M0>(&mut wtxn).unwrap();
+                wtxn.commit().unwrap();
+            });
+    }
+
+    // delete a 1% batch of items from a pre-built index, then build + commit
+    #[divan::bench(
+        consts = [768],
+        max_time = 60.0,
+        sample_count = 10,
+        sample_size = 1,
+    )]
+    fn delete_batch_from_built_index<const DIM: usize>(bencher: divan::Bencher) {
+        let env = setup_lmdb();
+        let db = build_base_index::<DIM>(&env).unwrap();
+        let writer: Writer<Cosine> = Writer::new(db, 0, DIM);
+
+        // each sample deletes a distinct range of the base ids
+        let next_id = Cell::new(0u32);
+
+        bencher
+            .with_inputs(|| {
+                let start = next_id.get();
+                next_id.set(start + BATCH as u32);
+                start
+            })
+            .bench_local_values(|start: u32| {
+                let mut rng = rng();
+                let mut wtxn = env.write_txn().unwrap();
+                for i in 0..BATCH as u32 {
+                    writer.del_item(&mut wtxn, start + i).unwrap();
+                }
+                writer.builder(&mut rng).ef_construction(32).build::<M, M0>(&mut wtxn).unwrap();
+                wtxn.commit().unwrap();
+            });
+    }
+}
+
 fn main() {
     divan::main();
 }
