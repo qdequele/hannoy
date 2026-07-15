@@ -1,13 +1,15 @@
 #[cfg(not(windows))]
 use proptest::prelude::*;
+use rand::distributions::Uniform;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{thread_rng, Rng, SeedableRng};
 use roaring::RoaringBitmap;
 
-use crate::distance::{BinaryQuantizedCosine, Cosine};
+use crate::distance::{BinaryQuantizedCosine, Cosine, Distance};
+use crate::node::Item;
 use crate::tests::{create_database, create_database_indices_with_items, rng, DatabaseHandle};
-use crate::{Reader, Writer};
+use crate::{ItemId, Reader, Writer};
 
 const M: usize = 16;
 const M0: usize = 32;
@@ -107,6 +109,63 @@ proptest! {
     #[test]
     fn all_items_are_reachable_3_3(n in 1..10000usize){
         all_items_are_reachable::<6,6>(n);
+    }
+}
+
+// Characterization test for the brute-force (linear scan) path taken when the
+// candidate set is below the linear-scan threshold: results must exactly match
+// an exact distance computation over the candidates, including skipping
+// candidate ids that don't exist in the database.
+#[test]
+fn filtered_search_matches_exact_scan() {
+    const DIM: usize = 128;
+    const N: usize = 2000;
+    const K: usize = 10;
+
+    let mut rng = rng();
+    let unif = Uniform::new(-1.0, 1.0);
+
+    let DatabaseHandle { env, database, tempdir: _ } = create_database::<Cosine>();
+    let mut wtxn = env.write_txn().unwrap();
+    let writer = Writer::new(database, 0, DIM);
+
+    let mut vectors = Vec::with_capacity(N);
+    for id in 0..N {
+        let vector: [f32; DIM] = std::array::from_fn(|_| rng.sample(unif));
+        writer.add_item(&mut wtxn, id as u32, &vector).unwrap();
+        vectors.push(vector);
+    }
+    writer.builder(&mut rng).build::<M, M0>(&mut wtxn).unwrap();
+    wtxn.commit().unwrap();
+
+    let rtxn = env.read_txn().unwrap();
+    let reader = Reader::<Cosine>::open(&rtxn, 0, database).unwrap();
+
+    // various candidate set sizes, all below the linear-scan threshold;
+    // some ids are out of range and must be skipped
+    for cand_len in [1usize, 7, 100, 500] {
+        let candidate_ids: Vec<u32> =
+            (0..cand_len).map(|_| rng.gen_range(0..(N as u32 + 100))).collect();
+        let candidates = RoaringBitmap::from_iter(candidate_ids.iter().copied());
+
+        let query: [f32; DIM] = std::array::from_fn(|_| rng.sample(unif));
+        let found =
+            reader.nns(K).candidates(&candidates).by_vector(&rtxn, &query).unwrap().into_nns();
+
+        // exact scan over the candidates using the same distance implementation
+        let q_item = Item::<Cosine>::new(query.to_vec());
+        let mut exact: Vec<(ItemId, f32)> = candidates
+            .iter()
+            .filter(|&id| (id as usize) < N)
+            .map(|id| {
+                let item = Item::<Cosine>::new(vectors[id as usize].to_vec());
+                (id, Cosine::distance(&q_item, &item))
+            })
+            .collect();
+        exact.sort_by(|(a_id, a_d), (b_id, b_d)| a_d.total_cmp(b_d).then(a_id.cmp(b_id)));
+        exact.truncate(K);
+
+        assert_eq!(found, exact, "brute-force filtered search diverged (cand_len={cand_len})");
     }
 }
 

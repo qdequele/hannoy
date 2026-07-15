@@ -98,6 +98,66 @@ mod hnsw {
     }
 }
 
+// Filtered search benchmarks: when the candidate set is below the linear-scan
+// threshold the reader takes the brute-force path, whose cost is per-candidate
+// CPU work (fetch + distance). Meilisearch hits this path on filtered queries.
+mod filtered {
+    use hannoy::Reader;
+    use rand::thread_rng;
+    use roaring::RoaringBitmap;
+
+    use super::*;
+
+    const BASE: usize = 50_000;
+    const CANDIDATES: usize = 500; // below the default linear-scan threshold (1000)
+
+    fn setup_lmdb() -> Env {
+        let temp_dir = tempdir().unwrap();
+        let env = unsafe {
+            EnvOpenOptions::new()
+                .map_size(1024 * 1024 * 1024 * 2) // 2GiB
+                .open(temp_dir)
+        }
+        .unwrap();
+        env
+    }
+
+    #[divan::bench(
+        consts = [768, 1536],
+        sample_count = 100,
+    )]
+    fn filtered_search_brute_force<const DIM: usize>(bencher: divan::Bencher) {
+        let env = setup_lmdb();
+        let mut wtxn = env.write_txn().unwrap();
+        let db: hannoy::Database<Cosine> = env.create_database(&mut wtxn, None).unwrap();
+        let writer: Writer<Cosine> = Writer::new(db, 0, DIM);
+        let mut rng = rng();
+        for vec_id in 0..BASE {
+            let mut vec = [0.0; DIM];
+            rng.fill(&mut vec);
+            writer.add_item(&mut wtxn, vec_id as u32, &vec).unwrap();
+        }
+        writer.builder(&mut rng).ef_construction(32).build::<M, M0>(&mut wtxn).unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = env.read_txn().unwrap();
+        let reader = Reader::<Cosine>::open(&rtxn, 0, db).unwrap();
+
+        bencher
+            .with_inputs(|| {
+                let mut query = [f32::default(); DIM];
+                thread_rng().fill(&mut query);
+                let candidates = RoaringBitmap::from_iter(
+                    (0..CANDIDATES).map(|_| thread_rng().gen_range(0..BASE as u32)),
+                );
+                (query, candidates)
+            })
+            .bench_local_values(|(query, candidates)| {
+                reader.nns(10).candidates(&candidates).by_vector(&rtxn, &query).unwrap();
+            });
+    }
+}
+
 fn main() {
     divan::main();
 }
