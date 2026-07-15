@@ -168,3 +168,56 @@ fn search_cancellation_works() {
     let searched = reader.nns(10).by_item_with_cancellation(&rtxn, 0, || true).unwrap().unwrap();
     assert!(searched.did_cancel());
 }
+
+#[test]
+fn sq8_cosine_recall_close_to_exact_search() {
+    use crate::distance::QuantizedCosine;
+
+    const DIM: usize = 256;
+    const N_ITEMS: usize = 1000;
+    const N_QUERIES: usize = 20;
+    const K: usize = 10;
+
+    let mut rng = rng();
+    let vectors: Vec<[f32; DIM]> = (0..N_ITEMS)
+        .map(|_| std::array::from_fn(|_| rng.gen_range(-1.0..1.0)))
+        .collect();
+
+    let DatabaseHandle { env, database, tempdir: _ } = create_database::<QuantizedCosine>();
+    let mut wtxn = env.write_txn().unwrap();
+    let writer = Writer::new(database, 0, DIM);
+    for (item_id, vector) in vectors.iter().enumerate() {
+        writer.add_item(&mut wtxn, item_id as u32, vector).unwrap();
+    }
+    writer.builder(&mut rng).build::<M, M0>(&mut wtxn).unwrap();
+    wtxn.commit().unwrap();
+
+    let rtxn = env.read_txn().unwrap();
+    let reader = Reader::<QuantizedCosine>::open(&rtxn, 0, database).unwrap();
+
+    let exact_cosine_top_k = |query: &[f32; DIM]| -> Vec<u32> {
+        let query_norm = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let mut distances: Vec<(u32, f32)> = vectors
+            .iter()
+            .enumerate()
+            .map(|(item_id, vector)| {
+                let dot = query.iter().zip(vector).map(|(a, b)| a * b).sum::<f32>();
+                let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+                (item_id as u32, 1.0 - dot / (query_norm * norm))
+            })
+            .collect();
+        distances.sort_by(|(_, a), (_, b)| a.total_cmp(b));
+        distances.into_iter().take(K).map(|(item_id, _)| item_id).collect()
+    };
+
+    let mut hits = 0;
+    for _ in 0..N_QUERIES {
+        let query: [f32; DIM] = std::array::from_fn(|_| rng.gen_range(-1.0..1.0));
+        let found = reader.nns(K).ef_search(50).by_vector(&rtxn, &query).unwrap().into_nns();
+        let exact = exact_cosine_top_k(&query);
+        hits += found.iter().filter(|(item_id, _)| exact.contains(item_id)).count();
+    }
+    let recall = hits as f32 / (N_QUERIES * K) as f32;
+    println!("sq8 cosine recall@{K} = {recall}");
+    assert!(recall >= 0.90, "recall@{K} = {recall}");
+}

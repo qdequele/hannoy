@@ -50,6 +50,7 @@ pub fn euclidean_distance_non_optimized(u: &UnalignedVector<f32>, v: &UnalignedV
     u.iter().zip(v.iter()).map(|(u, v)| (u - v) * (u - v)).sum()
 }
 
+/// Dot product of two f32 vectors, dispatched to the best SIMD kernel available.
 pub fn dot_product(u: &UnalignedVector<f32>, v: &UnalignedVector<f32>) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
@@ -78,6 +79,7 @@ pub fn dot_product(u: &UnalignedVector<f32>, v: &UnalignedVector<f32>) -> f32 {
     dot_product_non_optimized(u, v)
 }
 
+/// Scalar reference implementation of [`dot_product`].
 pub fn dot_product_non_optimized(u: &UnalignedVector<f32>, v: &UnalignedVector<f32>) -> f32 {
     u.iter().zip(v.iter()).map(|(a, b)| a * b).sum()
 }

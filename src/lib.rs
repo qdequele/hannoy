@@ -110,17 +110,26 @@ pub use writer::{HannoyBuilder, Writer};
 pub mod internals {
     pub use crate::distance::{
         NodeHeaderBinaryQuantizedCosine, NodeHeaderCosine, NodeHeaderEuclidean,
+        NodeHeaderQuantizedCosine,
     };
     pub use crate::key::KeyCodec;
     pub use crate::node::{Item, NodeCodec};
     pub use crate::unaligned_vector::{SizeMismatch, UnalignedVector, UnalignedVectorCodec};
+
+    /// Internal distance kernels, exposed for benchmarking only.
+    #[doc(hidden)]
+    pub mod kernels {
+        pub use crate::spaces::simple::{dot_product, dot_product_non_optimized};
+        pub use crate::spaces::sq8::{dot_product_sq8, dot_product_sq8_non_optimized};
+        pub use crate::unaligned_vector::SQ8;
+    }
 }
 
 /// The set of distances implementing the [`Distance`] and supported by hannoy.
 pub mod distances {
     pub use crate::distance::{
         BinaryQuantizedCosine, BinaryQuantizedEuclidean, BinaryQuantizedManhattan, Cosine,
-        Euclidean, Hamming, Manhattan,
+        Euclidean, Hamming, Manhattan, QuantizedCosine,
     };
 }
 

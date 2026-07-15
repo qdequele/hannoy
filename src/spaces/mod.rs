@@ -1,4 +1,5 @@
 pub mod simple;
+pub mod sq8;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod simple_sse;

@@ -98,6 +98,100 @@ mod hnsw {
     }
 }
 
+// distance kernel microbenchmarks: f32 vs SQ8 (scalar and dispatched/SDOT)
+mod distance_kernels {
+    use std::hint::black_box;
+
+    use hannoy::internals::kernels::{
+        dot_product, dot_product_sq8, dot_product_sq8_non_optimized, SQ8,
+    };
+    use hannoy::internals::UnalignedVector;
+
+    use super::*;
+
+    fn random_vec(dim: usize) -> Vec<f32> {
+        let mut rng = rng();
+        (0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect()
+    }
+
+    #[divan::bench(consts = [768, 1536], sample_count = 1000)]
+    fn dot_f32<const DIM: usize>(bencher: divan::Bencher) {
+        let u = random_vec(DIM);
+        let v = random_vec(DIM);
+        let u = UnalignedVector::<f32>::from_slice(&u);
+        let v = UnalignedVector::<f32>::from_slice(&v);
+        bencher.bench_local(|| dot_product(black_box(&u), black_box(&v)));
+    }
+
+    #[divan::bench(consts = [768, 1536], sample_count = 1000)]
+    fn dot_sq8<const DIM: usize>(bencher: divan::Bencher) {
+        let u = random_vec(DIM);
+        let v = random_vec(DIM);
+        let u = UnalignedVector::<SQ8>::from_slice(&u);
+        let v = UnalignedVector::<SQ8>::from_slice(&v);
+        bencher.bench_local(|| dot_product_sq8(black_box(&u), black_box(&v)));
+    }
+
+    #[divan::bench(consts = [768, 1536], sample_count = 1000)]
+    fn dot_sq8_scalar<const DIM: usize>(bencher: divan::Bencher) {
+        let u = random_vec(DIM);
+        let v = random_vec(DIM);
+        let u = UnalignedVector::<SQ8>::from_slice(&u);
+        let v = UnalignedVector::<SQ8>::from_slice(&v);
+        bencher.bench_local(|| dot_product_sq8_non_optimized(black_box(&u), black_box(&v)));
+    }
+}
+
+// hnsw search benchmark on the SQ8-quantized cosine distance
+mod hnsw_sq8 {
+    use hannoy::distances::QuantizedCosine;
+    use hannoy::Reader;
+    use rand::thread_rng;
+
+    use super::*;
+
+    #[divan::bench(
+        consts = [512, 768, 1536],
+        sample_count = 100,
+    )]
+    fn search_hnsw_sq8<const DIM: usize>(bencher: divan::Bencher) {
+        let temp_dir = tempdir().unwrap();
+        let env = unsafe {
+            EnvOpenOptions::new()
+                .map_size(1024 * 1024 * 1024 * 2) // 2GiB
+                .open(temp_dir)
+        }
+        .unwrap();
+
+        let mut wtxn = env.write_txn().unwrap();
+        let db: Database<QuantizedCosine> = env.create_database(&mut wtxn, None).unwrap();
+        let writer: Writer<QuantizedCosine> = Writer::new(db, 0, DIM);
+        let mut rng = rng();
+        for vec_id in 0..50000usize {
+            let mut vec = [0.0; DIM];
+            rng.fill(&mut vec);
+            writer.add_item(&mut wtxn, vec_id as u32, &vec).unwrap();
+        }
+        let mut builder = writer.builder(&mut rng);
+        builder.ef_construction(32).build::<M, M0>(&mut wtxn).unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = env.read_txn().unwrap();
+
+        bencher
+            .with_inputs(|| {
+                let mut query = [f32::default(); DIM];
+                thread_rng().fill(&mut query);
+                // Reader::open can incur some system calls that mess with profiling
+                let reader = Reader::<QuantizedCosine>::open(&rtxn, 0, db).unwrap();
+                (reader, query)
+            })
+            .bench_local_values(|(reader, query)| {
+                reader.nns(10).by_vector(&rtxn, &query).unwrap();
+            });
+    }
+}
+
 fn main() {
     divan::main();
 }

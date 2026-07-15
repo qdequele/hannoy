@@ -41,12 +41,12 @@ centered; this is the standard scheme for cosine similarity.
 
 - **Scalar fallback**: i32 accumulation loop (auto-vectorizes on all
   targets; exact integer arithmetic).
-- **aarch64 SDOT path**: `#[target_feature(enable = "neon,dotprod")]` using
-  `vdotq_s32`, 4 independent accumulators, 64 i8 elements per iteration,
-  unaligned loads; selected at runtime via
-  `is_aarch64_feature_detected!("dotprod")` (same dispatch pattern as the
-  existing NEON f32 kernels). `vdotq_s32` is stable since Rust 1.87; CI is on
-  1.89.
+- **aarch64 SDOT path**: `#[target_feature(enable = "neon,dotprod")]`, 4
+  independent accumulators, 64 i8 elements per iteration; selected at runtime
+  via `is_aarch64_feature_detected!("dotprod")` (same dispatch pattern as the
+  existing NEON f32 kernels). The `vdotq_s32` intrinsic is still **unstable**
+  (`stdarch_neon_dotprod`), so `SDOT` is emitted via stable inline asm
+  (`sdot {acc}.4s, {a}.16b, {b}.16b` with `vreg` operands).
 - Overflow: `|q| ≤ 127`, so i32 accumulation is exact up to ~133k dimensions.
   Both paths produce **bit-identical** results (integer arithmetic).
 
