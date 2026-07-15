@@ -490,25 +490,39 @@ impl<D: Distance> Reader<D> {
             Ok(advised_size)
         };
 
-        // Load links and vectors for layers > 0.
+        // Load links and vectors for layers > 0: collect the (few) upper-layer
+        // entries in a single database pass, then advise them from the top
+        // layer down so the memory budget is spent on the upper layers first.
         let mut added = RoaringBitmap::new();
-        for lvl in (1..=metadata.max_level).rev() {
+        if metadata.max_level > 0 {
+            let mut per_layer: Vec<Vec<(ItemId, &[u8])>> =
+                vec![Vec::new(); metadata.max_level as usize];
             for result in database.remap_data_type::<Bytes>().iter(rtxn)? {
-                if available_memory < largest_alloc.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
                 let (key, item) = result?;
-                if key.node.layer != lvl {
+                let lvl = key.node.layer as usize;
+                if lvl == 0 {
                     continue;
                 }
-                match madvise_page(item) {
-                    Ok(usage) => available_memory -= usage,
-                    Err(e) => {
-                        warn!(e=?e);
+                // entries above the metadata's max level should not exist; skip
+                // them like the per-level scan used to
+                let Some(bucket) = per_layer.get_mut(lvl - 1) else { continue };
+                bucket.push((key.node.item, item));
+            }
+
+            for entries in per_layer.into_iter().rev() {
+                for (item_id, item) in entries {
+                    if available_memory < largest_alloc.load(Ordering::Relaxed) {
                         return Ok(());
                     }
+                    match madvise_page(item) {
+                        Ok(usage) => available_memory -= usage,
+                        Err(e) => {
+                            warn!(e=?e);
+                            return Ok(());
+                        }
+                    }
+                    added.insert(item_id);
                 }
-                added.insert(key.node.item);
             }
         }
 
