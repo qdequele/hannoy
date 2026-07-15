@@ -98,6 +98,46 @@ mod hnsw {
     }
 }
 
+// Reader::open with the prefetch pass enabled (HANNOY_READER_PREFETCH_MEMORY).
+// The pass walks the database to madvise upper-layer nodes into RAM.
+mod reader_open {
+    use hannoy::Reader;
+
+    use super::*;
+
+    #[divan::bench(sample_count = 20)]
+    fn open_with_prefetch(bencher: divan::Bencher) {
+        const DIM: usize = 768;
+        const BASE: usize = 50_000;
+
+        let temp_dir = tempdir().unwrap();
+        let env = unsafe {
+            EnvOpenOptions::new()
+                .map_size(1024 * 1024 * 1024 * 2) // 2GiB
+                .open(temp_dir)
+        }
+        .unwrap();
+
+        let mut wtxn = env.write_txn().unwrap();
+        let db: Database<Cosine> = env.create_database(&mut wtxn, None).unwrap();
+        let writer: Writer<Cosine> = Writer::new(db, 0, DIM);
+        let mut rng = rng();
+        for vec_id in 0..BASE {
+            let mut vec = [0.0; DIM];
+            rng.fill(&mut vec);
+            writer.add_item(&mut wtxn, vec_id as u32, &vec).unwrap();
+        }
+        writer.builder(&mut rng).ef_construction(32).build::<M, M0>(&mut wtxn).unwrap();
+        wtxn.commit().unwrap();
+
+        // budget larger than the database so the prefetch pass runs to completion
+        std::env::set_var("HANNOY_READER_PREFETCH_MEMORY", format!("{}", 1024 * 1024 * 1024));
+
+        let rtxn = env.read_txn().unwrap();
+        bencher.bench_local(|| Reader::<Cosine>::open(&rtxn, 0, db).unwrap());
+    }
+}
+
 fn main() {
     divan::main();
 }
