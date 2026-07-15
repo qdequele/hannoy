@@ -422,11 +422,11 @@ fn overwrite_one_item_incremental() {
     Links 0: Links(Links { links: RoaringBitmap<[1, 2]> })
     Links 0: Links(Links { links: RoaringBitmap<[2]> })
     Links 1: Links(Links { links: RoaringBitmap<[0, 2]> })
-    Links 2: Links(Links { links: RoaringBitmap<[1, 4]> })
+    Links 2: Links(Links { links: RoaringBitmap<[0, 1, 3]> })
     Links 2: Links(Links { links: RoaringBitmap<[0, 3]> })
-    Links 3: Links(Links { links: RoaringBitmap<[5]> })
+    Links 3: Links(Links { links: RoaringBitmap<[2, 4, 5]> })
     Links 3: Links(Links { links: RoaringBitmap<[2]> })
-    Links 4: Links(Links { links: RoaringBitmap<[2, 3, 5]> })
+    Links 4: Links(Links { links: RoaringBitmap<[3, 5]> })
     Links 5: Links(Links { links: RoaringBitmap<[3, 4]> })
     Item 0: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [0.0000, 0.0000] })
     Item 1: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [1.0000, 0.0000] })
@@ -744,6 +744,58 @@ proptest! {
         }
         writer.builder(&mut rng).build::<M, M0>(&mut wtxn).unwrap();
     }
+}
+
+// Incremental builds must only rewrite the nodes whose links actually changed.
+// We measure this through LMDB page allocation: right after the base build the
+// freelist is empty, so the pages allocated by the incremental transaction are
+// (approximately) the pages it dirtied — copy-on-write cannot reuse pages that
+// the same transaction shadowed. If the build rewrites the whole links tree,
+// this count scales with the index size instead of the batch size.
+#[test]
+fn incremental_build_writes_scale_with_batch_not_index() {
+    const DIM: usize = 16;
+    const N: usize = 30_000;
+    const M: usize = 8;
+    const M0: usize = 16;
+
+    let DatabaseHandle { env, database, tempdir: _ } = create_database::<Cosine>();
+    let mut rng = rng();
+    let unif = Uniform::new(-1.0, 1.0);
+
+    let mut wtxn = env.write_txn().unwrap();
+    let writer = Writer::new(database, 0, DIM);
+    for i in 0..N {
+        let vector: [f32; DIM] = std::array::from_fn(|_| rng.sample(unif));
+        writer.add_item(&mut wtxn, i as u32, &vector).unwrap();
+    }
+    writer.builder(&mut rng).ef_construction(50).build::<M, M0>(&mut wtxn).unwrap();
+    wtxn.commit().unwrap();
+
+    let pages_before = env.info().last_page_number;
+
+    // insert a single item and rebuild
+    let mut wtxn = env.write_txn().unwrap();
+    let vector: [f32; DIM] = std::array::from_fn(|_| rng.sample(unif));
+    writer.add_item(&mut wtxn, N as u32, &vector).unwrap();
+    writer.builder(&mut rng).ef_construction(50).build::<M, M0>(&mut wtxn).unwrap();
+    wtxn.commit().unwrap();
+
+    let pages_after = env.info().last_page_number;
+    let pages_written = pages_after.saturating_sub(pages_before);
+    eprintln!(
+        "incremental build of 1 item dirtied {pages_written} pages \
+         (last_page_number {pages_before} -> {pages_after})"
+    );
+
+    // A single insert touches its own links plus at most ~M0 + M*levels
+    // backlinked neighbours, each dirtying a bounded number of B-tree pages.
+    // Rewriting the whole links tree of a 30k index costs hundreds of pages
+    // regardless of the page size.
+    assert!(
+        pages_written <= 100,
+        "incremental build of 1 item dirtied {pages_written} pages, expected <= 100",
+    );
 }
 
 #[test]

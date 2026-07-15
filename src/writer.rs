@@ -577,7 +577,8 @@ impl<D: Distance> Writer<D> {
         // Remove deleted links from lmdb AFTER build; in DiskANN we use a deleted item's
         // neighbours when filling in the "gaps" left in the graph from deletions. See
         // [`HnswBuilder::maybe_patch_old_links`] for more details.
-        self.delete_links_from_db(&to_delete, wtxn, options)?;
+        let total_items = item_indices.len() + to_delete.len();
+        self.delete_links_from_db(&to_delete, total_items, wtxn, options)?;
 
         debug!("write the metadata...");
         options.progress.update(HannoyBuild::WriteTheMetadata);
@@ -631,7 +632,7 @@ impl<D: Distance> Writer<D> {
             .expect("The metadata must be there");
 
         // 3. delete all links
-        self.delete_links_from_db(&item_ids, wtxn, options)?;
+        self.delete_links_from_db(&item_ids, item_ids.len(), wtxn, options)?;
 
         // 4. trigger build
         self.build::<R, P, M, M0>(wtxn, rng, options)
@@ -687,19 +688,43 @@ impl<D: Distance> Writer<D> {
         Ok((updated_items, deleted_items))
     }
 
-    // Iterates over links in lmdb and deletes those in `to_delete`. There can be several links
-    // with the same NodeId.item, each differing by their layer
+    // Deletes the links of every item in `to_delete`. There can be several links
+    // with the same NodeId.item, each differing by their layer.
+    //
+    // `total_items` is the number of items in the index (deleted ones included) and drives
+    // the deletion strategy: when deleting a small fraction, links are removed by direct
+    // key lookups; when deleting most of the index, a sequential scan is cheaper.
     fn delete_links_from_db<P>(
         &self,
         to_delete: &RoaringBitmap,
+        total_items: u64,
         wtxn: &mut RwTxn,
         options: &BuildOption<P>,
     ) -> Result<()>
     where
         P: steppe::Progress,
     {
+        if to_delete.is_empty() {
+            return Ok(());
+        }
+
         debug!("started deleting the links...");
         options.progress.update(HannoyBuild::DeletingTheLinks);
+
+        if to_delete.len() * 4 < total_items {
+            // An item's links always exist on the contiguous layer range 0..=its_level,
+            // so we can probe upward until the first missing layer.
+            for (index, item) in to_delete.iter().enumerate() {
+                if index % CANCELLATION_PROBING == 0 && (options.cancel)() {
+                    return Err(Error::BuildCancelled);
+                }
+                let mut layer = 0;
+                while self.database.delete(wtxn, &Key::links(self.index, item, layer))? {
+                    layer += 1;
+                }
+            }
+            return Ok(());
+        }
 
         let mut cursor = self
             .database

@@ -32,6 +32,10 @@ pub(crate) type ScoredLink = (OrderedFloat, ItemId);
 /// State with stack-allocated graph edges
 pub struct NodeState<const M: usize> {
     links: ArrayVec<[ScoredLink; M]>,
+    /// Whether this node's links changed during the current build. Only dirty
+    /// nodes are written back to LMDB; nodes merely visited during graph
+    /// traversal keep their stored links untouched.
+    dirty: bool,
 }
 
 impl<const M: usize> Debug for NodeState<M> {
@@ -188,28 +192,39 @@ impl<'a, D: Distance, const M: usize, const M0: usize> HnswBuilder<'a, D, M, M0>
 
         drop(lmdb);
 
-        // Single-threaded write to lmdb
+        // Single-threaded write to lmdb. Only nodes whose links changed are
+        // written, in key order to minimize B-tree page churn.
         options.progress.update(HannoyBuild::WritingTheItems);
         let mut cancellation_index = 0;
 
+        let mut dirty_nodes = Vec::new();
         for (lvl, map) in self.layers.iter().enumerate() {
             let map_guard = map.pin();
-
             for (item_id, node_state) in &map_guard {
-                if cancellation_index % CANCELLATION_PROBING == 0 && (self.cancel)() {
-                    return Err(Error::BuildCancelled);
+                if node_state.dirty {
+                    dirty_nodes.push((*item_id, lvl as u8));
                 }
-
-                let key = Key::links(index, *item_id, lvl as u8);
-                let links = Links {
-                    links: Cow::Owned(RoaringBitmap::from_iter(
-                        node_state.links.iter().map(|(_, i)| *i),
-                    )),
-                };
-
-                database.put(wtxn, &key, &Node::Links(links))?;
-                cancellation_index += 1;
             }
+        }
+        dirty_nodes.sort_unstable();
+
+        for (item_id, lvl) in dirty_nodes {
+            if cancellation_index % CANCELLATION_PROBING == 0 && (self.cancel)() {
+                return Err(Error::BuildCancelled);
+            }
+
+            let map_guard = self.layers[lvl as usize].pin();
+            let node_state = map_guard.get(&item_id).expect("dirty node must be in the layer map");
+
+            let key = Key::links(index, item_id, lvl);
+            let links = Links {
+                links: Cow::Owned(RoaringBitmap::from_iter(
+                    node_state.links.iter().map(|(_, i)| *i),
+                )),
+            };
+
+            database.put(wtxn, &key, &Node::Links(links))?;
+            cancellation_index += 1;
         }
 
         Ok(build_stats)
@@ -263,8 +278,15 @@ impl<'a, D: Distance, const M: usize, const M0: usize> HnswBuilder<'a, D, M, M0>
         }
 
         // Schedule old entry point ids for re-indexing, otherwise we end up building a completely
-        // isolated sub-graph.
-        levels.extend(new_eps.iter().map(|id| (id, self.max_level)));
+        // isolated sub-graph. This is only needed when the entry point set was damaged by
+        // deletions (replacements need links on every layer) or when the graph grows a new top
+        // level (the old graph must be linked under the new entry points). Intact entry points
+        // already have links at every layer and don't need to be re-inserted.
+        let mut reinserted_eps = RoaringBitmap::new();
+        if !del_eps.is_empty() || cur_max_level > self.max_level {
+            levels.extend(new_eps.iter().map(|id| (id, self.max_level)));
+            reinserted_eps |= &new_eps;
+        }
         levels.sort_unstable_by(|(_, a), (_, b)| b.cmp(a));
 
         // Case 2: if the new build puts points on higher levels than before, then we have new hnsw
@@ -285,7 +307,7 @@ impl<'a, D: Distance, const M: usize, const M0: usize> HnswBuilder<'a, D, M, M0>
         }
 
         self.entry_points = new_eps.iter().collect();
-        Ok(new_eps)
+        Ok(reinserted_eps)
     }
 
     fn insert(
@@ -331,6 +353,10 @@ impl<'a, D: Distance, const M: usize, const M0: usize> HnswBuilder<'a, D, M, M0>
     /// the end of indexing we need to merge the old and new links and prune ones pointing to
     /// deleted items.
     /// Algorithm 4 from FreshDiskANN paper.
+    ///
+    /// Only nodes whose links actually change are processed: nodes made dirty by the current
+    /// build (they need their stored links merged in) and nodes referencing a deleted item
+    /// (they need patching). Everything else keeps its stored links and is never rewritten.
     fn fill_gaps_from_deleted<P>(
         &mut self,
         lmdb: &FrozenReader<'_, D>,
@@ -343,35 +369,61 @@ impl<'a, D: Distance, const M: usize, const M0: usize> HnswBuilder<'a, D, M, M0>
         debug!("Repairing connections to deleted items, and linking old and new graphs");
         options.progress.update(HannoyBuild::PatchOldNewDeletedLinks);
 
-        let links_in_db: Vec<_> = lmdb
-            .iter_links()?
-            .map(|result| {
-                result.map(|((id, lvl), v)| {
-                    // Resize the layers if necessary. We must do this to accomodate links from
-                    // previous builds that exist on levels larger than our current one.
-                    if self.layers.len() <= lvl as usize {
-                        self.layers.resize_with(lvl as usize + 1, HashMap::new);
+        let candidates: Vec<((ItemId, usize), RoaringBitmap)> = if to_delete.is_empty() {
+            // Without deletions only dirty nodes change; fetch their stored
+            // links directly instead of scanning the whole links database.
+            let mut candidates = Vec::new();
+            for (lvl, map) in self.layers.iter().enumerate() {
+                let map_guard = map.pin();
+                for (id, node_state) in &map_guard {
+                    if !node_state.dirty {
+                        continue;
                     }
-                    ((id, lvl as usize), v.into_owned())
-                })
-            })
-            .collect();
+                    match lmdb.links(*id, lvl) {
+                        Ok(Links { links }) => candidates.push(((*id, lvl), links.into_owned())),
+                        // Nodes with no stored links (e.g. new items) have nothing to merge.
+                        Err(Error::MissingKey { .. }) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            candidates
+        } else {
+            // With deletions we must scan all stored links to find the nodes
+            // referencing a deleted item.
+            let mut candidates = Vec::new();
+            for result in lmdb.iter_links()? {
+                let ((id, lvl), links) = result?;
+                let lvl = lvl as usize;
+
+                // Resize the layers if necessary. We must do this to accomodate links from
+                // previous builds that exist on levels larger than our current one.
+                if self.layers.len() <= lvl {
+                    self.layers.resize_with(lvl + 1, HashMap::new);
+                }
+
+                // Since we delete links AFTER a build (we need to do this to apply
+                // diskann-approach for patching), links belonging to deleted items may still
+                // be present. We don't care about patching them.
+                if to_delete.contains(id) {
+                    continue;
+                }
+
+                let is_dirty = self.layers[lvl].pin().get(&id).is_some_and(|s| s.dirty);
+                if is_dirty || !links.is_disjoint(to_delete) {
+                    candidates.push(((id, lvl), links.into_owned()));
+                }
+            }
+            candidates
+        };
 
         let cancel_index = AtomicUsize::new(0);
 
-        links_in_db.into_par_iter().try_for_each(|result| {
+        candidates.into_par_iter().try_for_each(|((id, lvl), links)| {
             if cancel_index.fetch_add(1, Ordering::Relaxed).is_multiple_of(CANCELLATION_PROBING)
                 && (self.cancel)()
             {
                 return Err(Error::BuildCancelled);
-            }
-            let ((id, lvl), links) = result?;
-
-            // Since we delete links AFTER a build (we need to do this to apply diskann-approach
-            // for patching), links belonging to deleted items may still be present. We don't
-            // care about patching them.
-            if to_delete.contains(id) {
-                return Ok(());
             }
             let del_subset = &links & to_delete;
 
@@ -395,7 +447,8 @@ impl<'a, D: Distance, const M: usize, const M0: usize> HnswBuilder<'a, D, M, M0>
                     bitmap.iter().map(|node_id| (OrderedFloat(0.0f32), node_id)).collect();
                 entries.extend(new_links);
 
-                let _ = map_guard.insert(id, NodeState { links: ArrayVec::from_iter(entries) });
+                let _ = map_guard
+                    .insert(id, NodeState { links: ArrayVec::from_iter(entries), dirty: true });
                 return Ok(());
             }
 
@@ -407,7 +460,8 @@ impl<'a, D: Distance, const M: usize, const M0: usize> HnswBuilder<'a, D, M, M0>
                 new_links.push((OrderedFloat(dist), other));
             }
             let pruned = self.robust_prune(new_links, lvl, self.alpha, lmdb)?;
-            let _ = map_guard.insert(id, NodeState { links: ArrayVec::from_iter(pruned) });
+            let _ =
+                map_guard.insert(id, NodeState { links: ArrayVec::from_iter(pruned), dirty: true });
             Ok(())
         })?;
 
@@ -416,10 +470,16 @@ impl<'a, D: Distance, const M: usize, const M0: usize> HnswBuilder<'a, D, M, M0>
 
     /// Rather than simply insert, we'll make it a no-op so we can re-insert the same item without
     /// overwriting it's links in mem. This is useful in cases like Vanama build.
+    /// Items registered here are being (re)inserted, so they are always marked dirty:
+    /// their links entry must exist in the database even if it ends up empty.
     fn add_in_layers_below(&self, item_id: ItemId, level: usize) {
         for level in 0..=level {
             let Some(map) = self.layers.get(level) else { break };
-            map.pin().get_or_insert(item_id, NodeState { links: array_vec![] });
+            map.pin().update_or_insert_with(
+                item_id,
+                |node_state| NodeState { links: node_state.links, dirty: true },
+                || NodeState { links: array_vec![], dirty: true },
+            );
         }
     }
 
@@ -447,8 +507,9 @@ impl<'a, D: Distance, const M: usize, const M0: usize> HnswBuilder<'a, D, M, M0>
         match pinned.get(&item_id) {
             Some(node_state) => res.extend(node_state.links.iter().map(|(_, i)| *i)),
             None => {
-                // lazily add this entry so he can get updated later
-                pinned.insert(item_id, NodeState { links: array_vec![] });
+                // lazily add this entry so he can get updated later; merely visiting
+                // a node does not make it dirty
+                pinned.insert(item_id, NodeState { links: array_vec![], dirty: false });
             }
         }
 
@@ -541,7 +602,7 @@ impl<'a, D: Distance, const M: usize, const M0: usize> HnswBuilder<'a, D, M, M0>
 
             if links.len() < cap {
                 links.push(q);
-                return NodeState { links };
+                return NodeState { links, dirty: true };
             }
 
             let new_links = self
@@ -549,11 +610,12 @@ impl<'a, D: Distance, const M: usize, const M0: usize> HnswBuilder<'a, D, M, M0>
                 .map(ArrayVec::from_iter)
                 .unwrap_or_else(|_| node_state.links);
 
-            NodeState { links: new_links }
+            NodeState { links: new_links, dirty: true }
         };
 
         map_guard.update_or_insert_with(p, _add_link, || NodeState {
             links: array_vec!([ScoredLink; M0] => q),
+            dirty: true,
         });
 
         Ok(())
