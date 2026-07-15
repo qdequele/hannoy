@@ -15,6 +15,7 @@ use rand::prelude::Distribution;
 use rand::Rng;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use roaring::RoaringBitmap;
+use rustc_hash::FxHashMap;
 use tinyvec::{array_vec, ArrayVec};
 use tracing::{debug, instrument};
 
@@ -573,15 +574,26 @@ impl<'a, D: Distance, const M: usize, const M0: usize> HnswBuilder<'a, D, M, M0>
         candidates.sort_by(|a, b| b.cmp(a));
         let mut selected: Vec<ScoredLink> = Vec::with_capacity(cap);
 
+        // Distances are computed between (almost) all candidate pairs, so memoize the
+        // item lookups: each id is fetched from LMDB once instead of O(candidates) times.
+        let mut items: FxHashMap<ItemId, Item<D>> = FxHashMap::default();
+
         while let Some((dist_to_query, c)) = candidates.pop() {
             if selected.len() == cap {
                 break;
             }
 
+            if !items.contains_key(&c) {
+                items.insert(c, lmdb.item(c)?);
+            }
+
             // ensure we're closer to the query than we are to other candidates
             let mut ok_to_add = true;
             for i in selected.iter().map(|(_, i)| *i) {
-                let d = D::distance(&lmdb.item(c)?, &lmdb.item(i)?);
+                if !items.contains_key(&i) {
+                    items.insert(i, lmdb.item(i)?);
+                }
+                let d = D::distance(&items[&c], &items[&i]);
                 if OrderedFloat(d * alpha) < dist_to_query {
                     ok_to_add = false;
                     break;
