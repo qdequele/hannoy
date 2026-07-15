@@ -1,4 +1,7 @@
+use std::borrow::Cow;
+
 use heed::types::DecodeIgnore;
+use heed::PutFlags;
 use proptest::proptest;
 use rand::distributions::Uniform;
 use rand::rngs::StdRng;
@@ -9,9 +12,10 @@ use roaring::RoaringBitmap;
 use super::{create_database, rng};
 use crate::distance::{BinaryQuantizedCosine, Cosine, Euclidean};
 use crate::key::{KeyCodec, Prefix, PrefixCodec};
+use crate::node::{Links, NodeCodec};
 use crate::reader::get_item;
 use crate::tests::{create_database_indices_with_items, DatabaseHandle};
-use crate::{Reader, Writer};
+use crate::{Node, Reader, Writer};
 
 const M: usize = 3;
 const M0: usize = 3;
@@ -74,15 +78,15 @@ fn use_u32_max_minus_one_for_a_vec() {
     writer.builder(&mut rng()).build::<M, M0>(&mut wtxn).unwrap();
     wtxn.commit().unwrap();
 
-    insta::assert_snapshot!(handle, @r###"
+    insta::assert_snapshot!(handle, @r#"
     ==================
     Dumping index 0
     Root: Metadata { dimensions: 3, items: RoaringBitmap<[4294967294]>, distance: "euclidean", entry_points: [4294967294], max_level: 1 }
     Version: Version { major: 0, minor: 1, patch: 3 }
-    Links 4294967294: Links(Links { links: RoaringBitmap<[]> })
-    Links 4294967294: Links(Links { links: RoaringBitmap<[]> })
+    Links 4294967294: Links([])
+    Links 4294967294: Links([])
     Item 4294967294: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [0.0000, 1.0000, 2.0000] })
-    "###);
+    "#);
 }
 
 #[test]
@@ -95,15 +99,15 @@ fn use_u32_max_for_a_vec() {
     writer.builder(&mut rng()).build::<M, M0>(&mut wtxn).unwrap();
     wtxn.commit().unwrap();
 
-    insta::assert_snapshot!(handle, @r###"
+    insta::assert_snapshot!(handle, @r#"
     ==================
     Dumping index 0
     Root: Metadata { dimensions: 3, items: RoaringBitmap<[4294967295]>, distance: "euclidean", entry_points: [4294967295], max_level: 1 }
     Version: Version { major: 0, minor: 1, patch: 3 }
-    Links 4294967295: Links(Links { links: RoaringBitmap<[]> })
-    Links 4294967295: Links(Links { links: RoaringBitmap<[]> })
+    Links 4294967295: Links([])
+    Links 4294967295: Links([])
     Item 4294967295: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [0.0000, 1.0000, 2.0000] })
-    "###);
+    "#);
 }
 
 #[test]
@@ -116,15 +120,15 @@ fn write_one_vector() {
     writer.builder(&mut rng()).build::<M, M0>(&mut wtxn).unwrap();
     wtxn.commit().unwrap();
 
-    insta::assert_snapshot!(handle, @r###"
+    insta::assert_snapshot!(handle, @r#"
     ==================
     Dumping index 0
     Root: Metadata { dimensions: 3, items: RoaringBitmap<[0]>, distance: "euclidean", entry_points: [0], max_level: 1 }
     Version: Version { major: 0, minor: 1, patch: 3 }
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
+    Links 0: Links([])
+    Links 0: Links([])
     Item 0: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [0.0000, 1.0000, 2.0000] })
-    "###);
+    "#);
 }
 
 #[test]
@@ -166,43 +170,43 @@ fn write_multiple_indexes() {
     }
     wtxn.commit().unwrap();
 
-    insta::assert_snapshot!(handle, @r###"
+    insta::assert_snapshot!(handle, @r#"
     ==================
     Dumping index 0
     Root: Metadata { dimensions: 3, items: RoaringBitmap<[0]>, distance: "euclidean", entry_points: [0], max_level: 1 }
     Version: Version { major: 0, minor: 1, patch: 3 }
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
+    Links 0: Links([])
+    Links 0: Links([])
     Item 0: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [0.0000, 1.0000, 2.0000] })
     ==================
     Dumping index 1
     Root: Metadata { dimensions: 3, items: RoaringBitmap<[0]>, distance: "euclidean", entry_points: [0], max_level: 1 }
     Version: Version { major: 0, minor: 1, patch: 3 }
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
+    Links 0: Links([])
+    Links 0: Links([])
     Item 0: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [0.0000, 1.0000, 2.0000] })
     ==================
     Dumping index 2
     Root: Metadata { dimensions: 3, items: RoaringBitmap<[0]>, distance: "euclidean", entry_points: [0], max_level: 1 }
     Version: Version { major: 0, minor: 1, patch: 3 }
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
+    Links 0: Links([])
+    Links 0: Links([])
     Item 0: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [0.0000, 1.0000, 2.0000] })
     ==================
     Dumping index 3
     Root: Metadata { dimensions: 3, items: RoaringBitmap<[0]>, distance: "euclidean", entry_points: [0], max_level: 1 }
     Version: Version { major: 0, minor: 1, patch: 3 }
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
+    Links 0: Links([])
+    Links 0: Links([])
     Item 0: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [0.0000, 1.0000, 2.0000] })
     ==================
     Dumping index 4
     Root: Metadata { dimensions: 3, items: RoaringBitmap<[0]>, distance: "euclidean", entry_points: [0], max_level: 1 }
     Version: Version { major: 0, minor: 1, patch: 3 }
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
+    Links 0: Links([])
+    Links 0: Links([])
     Item 0: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [0.0000, 1.0000, 2.0000] })
-    "###);
+    "#);
 }
 
 #[test]
@@ -385,27 +389,27 @@ fn overwrite_one_item_incremental() {
     writer.builder(&mut rng).build::<M, M0>(&mut wtxn).unwrap();
     wtxn.commit().unwrap();
 
-    insta::assert_snapshot!(handle, @r###"
+    insta::assert_snapshot!(handle, @r#"
     ==================
     Dumping index 0
     Root: Metadata { dimensions: 2, items: RoaringBitmap<[0, 1, 2, 3, 4, 5]>, distance: "euclidean", entry_points: [0, 2, 3], max_level: 1 }
     Version: Version { major: 0, minor: 1, patch: 3 }
-    Links 0: Links(Links { links: RoaringBitmap<[1, 2]> })
-    Links 0: Links(Links { links: RoaringBitmap<[2]> })
-    Links 1: Links(Links { links: RoaringBitmap<[0, 2]> })
-    Links 2: Links(Links { links: RoaringBitmap<[0, 1, 3]> })
-    Links 2: Links(Links { links: RoaringBitmap<[0, 3]> })
-    Links 3: Links(Links { links: RoaringBitmap<[2, 4]> })
-    Links 3: Links(Links { links: RoaringBitmap<[2]> })
-    Links 4: Links(Links { links: RoaringBitmap<[3, 5]> })
-    Links 5: Links(Links { links: RoaringBitmap<[4]> })
+    Links 0: Links([1, 2])
+    Links 0: Links([2])
+    Links 1: Links([0, 2])
+    Links 2: Links([0, 1, 3])
+    Links 2: Links([0, 3])
+    Links 3: Links([2, 4])
+    Links 3: Links([2])
+    Links 4: Links([3, 5])
+    Links 5: Links([4])
     Item 0: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [0.0000, 0.0000] })
     Item 1: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [1.0000, 0.0000] })
     Item 2: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [2.0000, 0.0000] })
     Item 3: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [3.0000, 0.0000] })
     Item 4: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [4.0000, 0.0000] })
     Item 5: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [5.0000, 0.0000] })
-    "###);
+    "#);
 
     let mut wtxn = handle.env.write_txn().unwrap();
     let writer = Writer::new(handle.database, 0, 2);
@@ -414,27 +418,27 @@ fn overwrite_one_item_incremental() {
     writer.builder(&mut rng).build::<M, M0>(&mut wtxn).unwrap();
     wtxn.commit().unwrap();
 
-    insta::assert_snapshot!(handle, @r###"
+    insta::assert_snapshot!(handle, @r#"
     ==================
     Dumping index 0
     Root: Metadata { dimensions: 2, items: RoaringBitmap<[0, 1, 2, 3, 4, 5]>, distance: "euclidean", entry_points: [0, 2, 3], max_level: 1 }
     Version: Version { major: 0, minor: 1, patch: 3 }
-    Links 0: Links(Links { links: RoaringBitmap<[1, 2]> })
-    Links 0: Links(Links { links: RoaringBitmap<[2]> })
-    Links 1: Links(Links { links: RoaringBitmap<[0, 2]> })
-    Links 2: Links(Links { links: RoaringBitmap<[1, 4]> })
-    Links 2: Links(Links { links: RoaringBitmap<[0, 3]> })
-    Links 3: Links(Links { links: RoaringBitmap<[5]> })
-    Links 3: Links(Links { links: RoaringBitmap<[2]> })
-    Links 4: Links(Links { links: RoaringBitmap<[2, 3, 5]> })
-    Links 5: Links(Links { links: RoaringBitmap<[3, 4]> })
+    Links 0: Links([1, 2])
+    Links 0: Links([2])
+    Links 1: Links([0, 2])
+    Links 2: Links([1, 4])
+    Links 2: Links([0, 3])
+    Links 3: Links([5])
+    Links 3: Links([2])
+    Links 4: Links([2, 3, 5])
+    Links 5: Links([3, 4])
     Item 0: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [0.0000, 0.0000] })
     Item 1: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [1.0000, 0.0000] })
     Item 2: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [2.0000, 0.0000] })
     Item 3: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [6.0000, 0.0000] })
     Item 4: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [4.0000, 0.0000] })
     Item 5: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [5.0000, 0.0000] })
-    "###);
+    "#);
 }
 
 // NOTE: this will fail while our deletions aren't properly handled
@@ -449,15 +453,15 @@ fn delete_one_item_in_a_one_item_db() {
     writer.builder(&mut rng).build::<M, M0>(&mut wtxn).unwrap();
     wtxn.commit().unwrap();
 
-    insta::assert_snapshot!(handle, @r###"
+    insta::assert_snapshot!(handle, @r#"
     ==================
     Dumping index 0
     Root: Metadata { dimensions: 2, items: RoaringBitmap<[0]>, distance: "euclidean", entry_points: [0], max_level: 1 }
     Version: Version { major: 0, minor: 1, patch: 3 }
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
+    Links 0: Links([])
+    Links 0: Links([])
     Item 0: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [0.0000, 0.0000] })
-    "###);
+    "#);
 
     // new transaction for the delete
     let mut wtxn = handle.env.write_txn().unwrap();
@@ -493,15 +497,15 @@ fn delete_document_in_an_empty_index_74() {
 
     wtxn.commit().unwrap();
 
-    insta::assert_snapshot!(handle, @r###"
+    insta::assert_snapshot!(handle, @r#"
     ==================
     Dumping index 0
     Root: Metadata { dimensions: 2, items: RoaringBitmap<[0]>, distance: "euclidean", entry_points: [0], max_level: 1 }
     Version: Version { major: 0, minor: 1, patch: 3 }
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
+    Links 0: Links([])
+    Links 0: Links([])
     Item 0: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [0.0000, 0.0000] })
-    "###);
+    "#);
 
     let mut wtxn = handle.env.write_txn().unwrap();
 
@@ -559,15 +563,15 @@ fn delete_one_item_in_a_single_document_database() {
     writer.builder(&mut rng).build::<M, M0>(&mut wtxn).unwrap();
     wtxn.commit().unwrap();
 
-    insta::assert_snapshot!(handle, @r###"
+    insta::assert_snapshot!(handle, @r#"
     ==================
     Dumping index 0
     Root: Metadata { dimensions: 2, items: RoaringBitmap<[0]>, distance: "cosine", entry_points: [0], max_level: 1 }
     Version: Version { major: 0, minor: 1, patch: 3 }
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
-    Links 0: Links(Links { links: RoaringBitmap<[]> })
+    Links 0: Links([])
+    Links 0: Links([])
     Item 0: Item(Item { header: NodeHeaderCosine { norm: "0.0000" }, vector: [0.0000, 0.0000] })
-    "###);
+    "#);
 
     let mut wtxn = handle.env.write_txn().unwrap();
     let writer = Writer::new(handle.database, 0, 2);
@@ -599,27 +603,27 @@ fn delete_one_item() {
     writer.builder(&mut rng).build::<3, 3>(&mut wtxn).unwrap();
     wtxn.commit().unwrap();
 
-    insta::assert_snapshot!(handle, @r###"
+    insta::assert_snapshot!(handle, @r#"
     ==================
     Dumping index 0
     Root: Metadata { dimensions: 2, items: RoaringBitmap<[0, 1, 2, 3, 4, 5]>, distance: "euclidean", entry_points: [0, 2, 3], max_level: 1 }
     Version: Version { major: 0, minor: 1, patch: 3 }
-    Links 0: Links(Links { links: RoaringBitmap<[1, 2]> })
-    Links 0: Links(Links { links: RoaringBitmap<[2]> })
-    Links 1: Links(Links { links: RoaringBitmap<[0, 2]> })
-    Links 2: Links(Links { links: RoaringBitmap<[0, 1, 3]> })
-    Links 2: Links(Links { links: RoaringBitmap<[0, 3]> })
-    Links 3: Links(Links { links: RoaringBitmap<[2, 4]> })
-    Links 3: Links(Links { links: RoaringBitmap<[2]> })
-    Links 4: Links(Links { links: RoaringBitmap<[3, 5]> })
-    Links 5: Links(Links { links: RoaringBitmap<[4]> })
+    Links 0: Links([1, 2])
+    Links 0: Links([2])
+    Links 1: Links([0, 2])
+    Links 2: Links([0, 1, 3])
+    Links 2: Links([0, 3])
+    Links 3: Links([2, 4])
+    Links 3: Links([2])
+    Links 4: Links([3, 5])
+    Links 5: Links([4])
     Item 0: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [0.0000, 0.0000] })
     Item 1: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [1.0000, 0.0000] })
     Item 2: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [2.0000, 0.0000] })
     Item 3: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [3.0000, 0.0000] })
     Item 4: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [4.0000, 0.0000] })
     Item 5: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [5.0000, 0.0000] })
-    "###);
+    "#);
 
     let mut wtxn = handle.env.write_txn().unwrap();
     let writer = Writer::new(handle.database, 0, 2);
@@ -629,25 +633,25 @@ fn delete_one_item() {
     writer.builder(&mut rng).build::<3, 3>(&mut wtxn).unwrap();
     wtxn.commit().unwrap();
 
-    insta::assert_snapshot!(handle, @r###"
+    insta::assert_snapshot!(handle, @r#"
     ==================
     Dumping index 0
     Root: Metadata { dimensions: 2, items: RoaringBitmap<[0, 1, 2, 4, 5]>, distance: "euclidean", entry_points: [0, 1, 2], max_level: 1 }
     Version: Version { major: 0, minor: 1, patch: 3 }
-    Links 0: Links(Links { links: RoaringBitmap<[1]> })
-    Links 0: Links(Links { links: RoaringBitmap<[1, 2]> })
-    Links 1: Links(Links { links: RoaringBitmap<[0, 2]> })
-    Links 1: Links(Links { links: RoaringBitmap<[0, 2]> })
-    Links 2: Links(Links { links: RoaringBitmap<[1, 2, 4]> })
-    Links 2: Links(Links { links: RoaringBitmap<[1, 2]> })
-    Links 4: Links(Links { links: RoaringBitmap<[2, 4, 5]> })
-    Links 5: Links(Links { links: RoaringBitmap<[4]> })
+    Links 0: Links([1])
+    Links 0: Links([1, 2])
+    Links 1: Links([0, 2])
+    Links 1: Links([0, 2])
+    Links 2: Links([1, 2, 4])
+    Links 2: Links([1, 2])
+    Links 4: Links([2, 4, 5])
+    Links 5: Links([4])
     Item 0: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [0.0000, 0.0000] })
     Item 1: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [1.0000, 0.0000] })
     Item 2: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [2.0000, 0.0000] })
     Item 4: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [4.0000, 0.0000] })
     Item 5: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [5.0000, 0.0000] })
-    "###);
+    "#);
 
     // delete another one
     let mut wtxn = handle.env.write_txn().unwrap();
@@ -658,23 +662,23 @@ fn delete_one_item() {
     writer.builder(&mut rng).build::<3, 3>(&mut wtxn).unwrap();
     wtxn.commit().unwrap();
 
-    insta::assert_snapshot!(handle, @r###"
+    insta::assert_snapshot!(handle, @r#"
     ==================
     Dumping index 0
     Root: Metadata { dimensions: 2, items: RoaringBitmap<[0, 2, 4, 5]>, distance: "euclidean", entry_points: [0, 2, 4], max_level: 1 }
     Version: Version { major: 0, minor: 1, patch: 3 }
-    Links 0: Links(Links { links: RoaringBitmap<[0, 2]> })
-    Links 0: Links(Links { links: RoaringBitmap<[0, 2]> })
-    Links 2: Links(Links { links: RoaringBitmap<[0, 2, 4]> })
-    Links 2: Links(Links { links: RoaringBitmap<[0, 2, 4]> })
-    Links 4: Links(Links { links: RoaringBitmap<[2, 4, 5]> })
-    Links 4: Links(Links { links: RoaringBitmap<[2]> })
-    Links 5: Links(Links { links: RoaringBitmap<[4]> })
+    Links 0: Links([0, 2])
+    Links 0: Links([0, 2])
+    Links 2: Links([0, 2, 4])
+    Links 2: Links([0, 2, 4])
+    Links 4: Links([2, 4, 5])
+    Links 4: Links([2])
+    Links 5: Links([4])
     Item 0: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [0.0000, 0.0000] })
     Item 2: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [2.0000, 0.0000] })
     Item 4: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [4.0000, 0.0000] })
     Item 5: Item(Item { header: NodeHeaderEuclidean { bias: "0.0000" }, vector: [5.0000, 0.0000] })
-    "###);
+    "#);
 }
 
 #[test]
@@ -744,6 +748,64 @@ proptest! {
         }
         writer.builder(&mut rng).build::<M, M0>(&mut wtxn).unwrap();
     }
+}
+
+// Databases written before the flat links encoding store links as serialized
+// RoaringBitmaps. They must stay fully readable, and incremental builds on top
+// of them must work (producing a mixed-format database).
+#[test]
+fn legacy_bitmap_links_database_is_readable_and_upgradable() {
+    const DIM: usize = 16;
+    let mut rng = rng();
+
+    let DatabaseHandle { env, database, tempdir: _ } =
+        create_database_indices_with_items::<Cosine, DIM, M, M0, _>(0..1, 100, &mut rng);
+
+    // Rewrite every links entry in the legacy bitmap format, exactly as an
+    // older version would have written it.
+    let mut wtxn = env.write_txn().unwrap();
+    let mut cursor = database
+        .remap_key_type::<PrefixCodec>()
+        .prefix_iter_mut(&mut wtxn, &Prefix::links(0))
+        .unwrap()
+        .remap_key_type::<KeyCodec>();
+    let mut rewritten = 0;
+    while let Some((key, node)) = cursor.next().transpose().unwrap() {
+        let Node::Links(links) = node else { unreachable!("must be a links node") };
+        let legacy = Node::Links(Links::Bitmap(Cow::Owned(links.to_bitmap())));
+        unsafe {
+            // safety: we own the value, no reference to the entry is kept
+            cursor
+                .put_current_with_options::<NodeCodec<Cosine>>(PutFlags::empty(), &key, &legacy)
+                .unwrap();
+        }
+        rewritten += 1;
+    }
+    drop(cursor);
+    wtxn.commit().unwrap();
+    assert!(rewritten >= 100, "expected to rewrite all links, got {rewritten}");
+
+    // 1. the legacy database opens, searches, and is structurally valid
+    let rtxn = env.read_txn().unwrap();
+    let reader = Reader::<Cosine>::open(&rtxn, 0, database).unwrap();
+    reader.assert_validity(&rtxn).unwrap();
+    let query: [f32; DIM] = std::array::from_fn(|_| rng.gen());
+    let found = reader.nns(10).by_vector(&rtxn, &query).unwrap().into_nns();
+    assert_eq!(found.len(), 10);
+    drop(rtxn);
+
+    // 2. an incremental build on top of it works, leaving a mixed-format database
+    let mut wtxn = env.write_txn().unwrap();
+    let writer = Writer::new(database, 0, DIM);
+    let vector: [f32; DIM] = std::array::from_fn(|_| rng.gen());
+    writer.add_item(&mut wtxn, 100, &vector).unwrap();
+    writer.builder(&mut rng).build::<M, M0>(&mut wtxn).unwrap();
+    wtxn.commit().unwrap();
+
+    let rtxn = env.read_txn().unwrap();
+    let reader = Reader::<Cosine>::open(&rtxn, 0, database).unwrap();
+    reader.assert_validity(&rtxn).unwrap();
+    assert!(reader.contains_item(&rtxn, 100).unwrap());
 }
 
 #[test]

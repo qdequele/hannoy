@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::f32;
@@ -19,7 +18,7 @@ use tinyvec::{array_vec, ArrayVec};
 use tracing::{debug, instrument};
 
 use crate::key::Key;
-use crate::node::{Item, Links, Node};
+use crate::node::{Item, ItemIds, Links, Node};
 use crate::ordered_float::OrderedFloat;
 use crate::parallel::FrozenReader;
 use crate::progress::{AtomicInsertItemsStep, HannoyBuild};
@@ -201,11 +200,12 @@ impl<'a, D: Distance, const M: usize, const M0: usize> HnswBuilder<'a, D, M, M0>
                 }
 
                 let key = Key::links(index, *item_id, lvl as u8);
-                let links = Links {
-                    links: Cow::Owned(RoaringBitmap::from_iter(
-                        node_state.links.iter().map(|(_, i)| *i),
-                    )),
-                };
+                // The flat encoding requires sorted, deduplicated ids (the
+                // bitmap used to do this implicitly).
+                let mut ids: Vec<ItemId> = node_state.links.iter().map(|(_, i)| *i).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                let links = Links::Flat(ItemIds::from_slice(&ids));
 
                 database.put(wtxn, &key, &Node::Links(links))?;
                 cancellation_index += 1;
@@ -352,7 +352,7 @@ impl<'a, D: Distance, const M: usize, const M0: usize> HnswBuilder<'a, D, M, M0>
                     if self.layers.len() <= lvl as usize {
                         self.layers.resize_with(lvl as usize + 1, HashMap::new);
                     }
-                    ((id, lvl as usize), v.into_owned())
+                    ((id, lvl as usize), v)
                 })
             })
             .collect();
@@ -435,7 +435,7 @@ impl<'a, D: Distance, const M: usize, const M0: usize> HnswBuilder<'a, D, M, M0>
         let mut res = Vec::new();
 
         // O(1) from frozzenreader
-        if let Ok(Links { links }) = lmdb.links(item_id, level) {
+        if let Ok(links) = lmdb.links(item_id, level) {
             build_stats.incr_lmdb_hits();
             res.extend(links.iter());
         }

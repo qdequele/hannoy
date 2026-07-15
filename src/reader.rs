@@ -336,7 +336,7 @@ impl<'a> Visitor<'a> {
             }
             let (_, c) = search_queue.pop().unwrap();
 
-            let Links { links } = get_links(rtxn, reader.database, reader.index, c, self.level)?
+            let links = get_links(rtxn, reader.database, reader.index, c, self.level)?
                 .expect("Links must exist");
 
             for point in links.iter() {
@@ -928,13 +928,13 @@ impl<D: Distance> Reader<D> {
             let (k, node) = result?;
             link_ids.insert(k.node.item);
 
-            let Links { links } = match node {
+            let links = match node {
                 Node::Links(links) => links,
                 Node::Item(_) => unreachable!("Node must not be an item"),
             };
 
             // this fails if links contains an item_id not in the db
-            assert!(links.is_subset(&item_ids));
+            assert!(links.to_bitmap().is_subset(&item_ids));
         }
         // each item should have one or more links
         assert_eq!(item_ids, link_ids);

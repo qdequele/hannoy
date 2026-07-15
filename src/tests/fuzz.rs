@@ -6,7 +6,7 @@ use std::{
 use crate::{
     distance::Cosine,
     key::{KeyCodec, Prefix, PrefixCodec},
-    node::{Links, Node, NodeCodec},
+    node::{Node, NodeCodec},
     node_id::NodeMode,
     tests::{create_database_indices_with_items, DatabaseHandle},
     Database, Reader, Writer,
@@ -62,8 +62,8 @@ fn assert_deleted_items_are_gone(
 
         match key.node.mode {
             NodeMode::Links => {
-                if let Node::Links(Links { links: links_bitmap }) = node {
-                    let link_intersection = deleted & links_bitmap.as_ref();
+                if let Node::Links(links) = node {
+                    let link_intersection = deleted & links.to_bitmap();
                     assert!(
                         link_intersection.is_empty(),
                         "LINKS VIOLATION: {:?} should be empty",

@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use heed::{RoTxn, RwTxn, WithoutTls};
 use roaring::RoaringBitmap;
 
@@ -49,8 +47,7 @@ impl<'t, D: Distance> FrozenReader<'t, D> {
     pub fn iter_layer_links(
         &self,
         layer: u8,
-    ) -> heed::Result<impl Iterator<Item = heed::Result<((ItemId, u8), Cow<'_, RoaringBitmap>)>>>
-    {
+    ) -> heed::Result<impl Iterator<Item = heed::Result<((ItemId, u8), RoaringBitmap)>> + '_> {
         let rtxn = self.rtxns.get_or(|| self.rtxns_pool.try_recv().unwrap());
         let prefix_key = Prefix::links(self.index);
 
@@ -73,7 +70,7 @@ impl<'t, D: Distance> FrozenReader<'t, D> {
                 }
 
                 match value.decode() {
-                    Ok(Node::Links(Links { links })) => Some(Ok(((item_id, level), links))),
+                    Ok(Node::Links(links)) => Some(Ok(((item_id, level), links.to_bitmap()))),
                     Ok(Node::Item(_)) => {
                         unreachable!("link at level {level} with item_id {item_id} not found")
                     }
@@ -85,8 +82,7 @@ impl<'t, D: Distance> FrozenReader<'t, D> {
     #[allow(clippy::type_complexity)]
     pub fn iter_links(
         &self,
-    ) -> heed::Result<impl Iterator<Item = heed::Result<((ItemId, u8), Cow<'_, RoaringBitmap>)>>>
-    {
+    ) -> heed::Result<impl Iterator<Item = heed::Result<((ItemId, u8), RoaringBitmap)>> + '_> {
         let rtxn = self.rtxns.get_or(|| self.rtxns_pool.try_recv().unwrap());
         let prefix_key = Prefix::links(self.index);
 
@@ -104,7 +100,7 @@ impl<'t, D: Distance> FrozenReader<'t, D> {
                 let Key { node: NodeId { item: item_id, layer: level, .. }, .. } = key;
 
                 match value {
-                    Node::Links(Links { links }) => Ok(((item_id, level), links)),
+                    Node::Links(links) => Ok(((item_id, level), links.to_bitmap())),
                     Node::Item(_) => {
                         unreachable!("link at level {level} with item_id {item_id} not found")
                     }

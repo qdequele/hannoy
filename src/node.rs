@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::mem::size_of;
-use std::ops::Deref;
 
 use bytemuck::{bytes_of, cast_slice, pod_read_unaligned};
 use byteorder::{ByteOrder, NativeEndian};
@@ -19,7 +18,13 @@ pub enum Node<'a, D: Distance> {
 }
 
 const NODE_TAG: u8 = 0;
+/// Legacy links encoding: a serialized `RoaringBitmap`. Still decoded for
+/// backward compatibility with databases written by previous versions, but
+/// never written anymore.
 const LINKS_TAG: u8 = 1;
+/// Current links encoding: a flat, sorted, deduplicated array of native-endian
+/// u32 ids, read zero-copy.
+const FLAT_LINKS_TAG: u8 = 2;
 
 impl<'a, D: Distance> Node<'a, D> {
     pub fn item(self) -> Option<Item<'a, D>> {
@@ -75,15 +80,86 @@ impl<D: Distance> Item<'_, D> {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct Links<'a> {
-    pub links: Cow<'a, RoaringBitmap>,
+/// The neighbours of a node.
+///
+/// Two on-disk representations exist: the legacy serialized `RoaringBitmap`
+/// and the current flat array of sorted u32 ids, which is read zero-copy.
+#[derive(Clone)]
+pub enum Links<'a> {
+    /// Legacy on-disk representation, decoded for backward compatibility.
+    Bitmap(Cow<'a, RoaringBitmap>),
+    /// Current on-disk representation: sorted, deduplicated ids, zero-copy.
+    Flat(ItemIds<'a>),
 }
 
-impl<'a> Deref for Links<'a> {
-    type Target = Cow<'a, RoaringBitmap>;
-    fn deref(&self) -> &Self::Target {
-        &self.links
+impl Default for Links<'_> {
+    fn default() -> Self {
+        Links::Flat(ItemIds::from_bytes(&[]))
+    }
+}
+
+impl fmt::Debug for Links<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        self.iter().for_each(|id| {
+            list.entry(&id);
+        });
+        list.finish()
+    }
+}
+
+impl<'a> Links<'a> {
+    /// Iterates over the neighbour ids without allocating.
+    pub fn iter(&self) -> LinksIter<'_> {
+        match self {
+            Links::Bitmap(bitmap) => LinksIter::Bitmap(bitmap.iter()),
+            Links::Flat(ids) => LinksIter::Flat(ids.raw_bytes().chunks_exact(size_of::<ItemId>())),
+        }
+    }
+
+    /// The number of neighbours.
+    pub fn len(&self) -> u64 {
+        match self {
+            Links::Bitmap(bitmap) => bitmap.len(),
+            Links::Flat(ids) => ids.len() as u64,
+        }
+    }
+
+    /// Converts the links to an owned bitmap. Only meant for the cold paths
+    /// performing set operations; the hot read paths use [`Self::iter`].
+    pub fn to_bitmap(&self) -> RoaringBitmap {
+        match self {
+            Links::Bitmap(bitmap) => bitmap.as_ref().clone(),
+            // ids are stored sorted and deduplicated
+            Links::Flat(ids) => RoaringBitmap::from_sorted_iter(ids.iter())
+                .unwrap_or_else(|_| RoaringBitmap::from_iter(ids.iter())),
+        }
+    }
+}
+
+/// A non-allocating iterator over the neighbour ids of a [`Links`] value.
+pub enum LinksIter<'a> {
+    /// Iterating a legacy bitmap.
+    Bitmap(roaring::bitmap::Iter<'a>),
+    /// Iterating a flat id array.
+    Flat(std::slice::ChunksExact<'a, u8>),
+}
+
+impl Iterator for LinksIter<'_> {
+    type Item = ItemId;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            LinksIter::Bitmap(iter) => iter.next(),
+            LinksIter::Flat(chunks) => chunks.next().map(NativeEndian::read_u32),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            LinksIter::Bitmap(iter) => iter.size_hint(),
+            LinksIter::Flat(chunks) => chunks.size_hint(),
+        }
     }
 }
 
@@ -138,9 +214,15 @@ impl<'a, D: Distance> BytesEncode<'a> for NodeCodec<D> {
                 bytes.extend_from_slice(bytes_of(header));
                 bytes.extend(vector.as_bytes());
             }
-            Node::Links(Links { links }) => {
+            // The legacy encoding is kept for the backward-compatibility tests;
+            // regular writes always go through the flat representation.
+            Node::Links(Links::Bitmap(links)) => {
                 bytes.push(LINKS_TAG);
                 links.serialize_into(&mut bytes)?;
+            }
+            Node::Links(Links::Flat(ids)) => {
+                bytes.push(FLAT_LINKS_TAG);
+                bytes.extend_from_slice(ids.raw_bytes());
             }
         }
         Ok(Cow::Owned(bytes))
@@ -161,8 +243,11 @@ impl<'a, D: Distance> BytesDecode<'a> for NodeCodec<D> {
             }
             [LINKS_TAG, bytes @ ..] => {
                 let links: Cow<'_, RoaringBitmap> =
-                    Cow::Owned(RoaringBitmap::deserialize_from(bytes).unwrap());
-                Ok(Node::Links(Links { links }))
+                    Cow::Owned(RoaringBitmap::deserialize_from(bytes)?);
+                Ok(Node::Links(Links::Bitmap(links)))
+            }
+            [FLAT_LINKS_TAG, bytes @ ..] => {
+                Ok(Node::Links(Links::Flat(ItemIds::from_bytes(bytes))))
             }
 
             [unknown_tag, ..] => {
@@ -244,22 +329,49 @@ mod tests {
     }
 
     #[test]
-    fn test_bitmap_codec() {
-        let mut bitmap = RoaringBitmap::new();
-        bitmap.insert(1);
-        bitmap.insert(42);
-
-        let links = Links { links: Cow::Owned(bitmap) };
+    fn test_flat_links_codec_roundtrip() {
+        let ids = [1u32, 42, 1000, u32::MAX];
+        let links = Links::Flat(super::ItemIds::from_slice(&ids));
         let db_item = Node::Links(links);
         let bytes = NodeCodec::<Cosine>::bytes_encode(&db_item).unwrap();
 
         let node = NodeCodec::<Cosine>::bytes_decode(&bytes).unwrap();
-        assert!(matches!(node, Node::Links(_)));
         let new_links = match node {
             Node::Links(links) => links,
             _ => unreachable!(),
         };
-        assert!(new_links.links.contains(1));
-        assert!(new_links.links.contains(42));
+        // the current format must decode zero-copy
+        assert!(matches!(new_links, Links::Flat(_)));
+        assert_eq!(new_links.iter().collect::<Vec<_>>(), ids);
+        assert_eq!(new_links.len(), ids.len() as u64);
+        assert_eq!(new_links.to_bitmap(), RoaringBitmap::from_iter(ids));
+    }
+
+    // Databases written before the flat encoding store links as serialized
+    // RoaringBitmaps under the legacy tag; they must remain readable.
+    #[test]
+    fn test_legacy_bitmap_links_still_decode() {
+        let mut bitmap = RoaringBitmap::new();
+        bitmap.insert(1);
+        bitmap.insert(42);
+
+        // encode through the legacy representation, exactly like old versions did
+        let links = Links::Bitmap(Cow::Owned(bitmap.clone()));
+        let db_item = Node::Links(links);
+        let bytes = NodeCodec::<Cosine>::bytes_encode(&db_item).unwrap();
+        // the legacy on-disk layout is `[LINKS_TAG, serialized roaring bitmap..]`
+        assert_eq!(bytes[0], super::LINKS_TAG);
+        let mut expected = vec![super::LINKS_TAG];
+        bitmap.serialize_into(&mut expected).unwrap();
+        assert_eq!(&*bytes, &expected);
+
+        let node = NodeCodec::<Cosine>::bytes_decode(&bytes).unwrap();
+        let new_links = match node {
+            Node::Links(links) => links,
+            _ => unreachable!(),
+        };
+        assert!(matches!(new_links, Links::Bitmap(_)));
+        assert_eq!(new_links.iter().collect::<Vec<_>>(), vec![1, 42]);
+        assert_eq!(new_links.to_bitmap(), bitmap);
     }
 }
