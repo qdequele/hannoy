@@ -116,10 +116,14 @@ proptest! {
 // candidate set is below the linear-scan threshold: results must exactly match
 // an exact distance computation over the candidates, including skipping
 // candidate ids that don't exist in the database.
+//
+// The linear scan never traverses the graph, so the index is built with a tiny
+// `ef_construction`: graph quality is irrelevant here and this keeps a
+// 200k-item build fast on the single-threaded test pool.
 #[test]
 fn filtered_search_matches_exact_scan() {
     const DIM: usize = 128;
-    const N: usize = 2000;
+    const N: usize = 200_000;
     const K: usize = 10;
 
     let mut rng = rng();
@@ -135,22 +139,28 @@ fn filtered_search_matches_exact_scan() {
         writer.add_item(&mut wtxn, id as u32, &vector).unwrap();
         vectors.push(vector);
     }
-    writer.builder(&mut rng).build::<M, M0>(&mut wtxn).unwrap();
+    writer.builder(&mut rng).ef_construction(4).build::<M, M0>(&mut wtxn).unwrap();
     wtxn.commit().unwrap();
 
     let rtxn = env.read_txn().unwrap();
     let reader = Reader::<Cosine>::open(&rtxn, 0, database).unwrap();
 
-    // various candidate set sizes, all below the linear-scan threshold;
-    // some ids are out of range and must be skipped
-    for cand_len in [1usize, 7, 100, 500] {
+    // various candidate set sizes; the linear-scan threshold is raised so even
+    // the 50k candidate set exercises the brute-force path. Some ids are out
+    // of range and must be skipped.
+    for cand_len in [1usize, 100, 10_000, 50_000] {
         let candidate_ids: Vec<u32> =
             (0..cand_len).map(|_| rng.gen_range(0..(N as u32 + 100))).collect();
         let candidates = RoaringBitmap::from_iter(candidate_ids.iter().copied());
 
         let query: [f32; DIM] = std::array::from_fn(|_| rng.sample(unif));
-        let found =
-            reader.nns(K).candidates(&candidates).by_vector(&rtxn, &query).unwrap().into_nns();
+        let found = reader
+            .nns(K)
+            .linear_below(100_000)
+            .candidates(&candidates)
+            .by_vector(&rtxn, &query)
+            .unwrap()
+            .into_nns();
 
         // exact scan over the candidates using the same distance implementation
         let q_item = Item::<Cosine>::new(query.to_vec());

@@ -108,8 +108,8 @@ mod filtered {
 
     use super::*;
 
-    const BASE: usize = 50_000;
-    const CANDIDATES: usize = 500; // below the default linear-scan threshold (1000)
+    const BASE: usize = 100_000;
+    const DIM: usize = 768;
 
     fn setup_lmdb() -> Env {
         let temp_dir = tempdir().unwrap();
@@ -122,11 +122,13 @@ mod filtered {
         env
     }
 
+    // CANDIDATES is the number of ids in the filter; the linear-scan threshold
+    // is raised so both volumes exercise the brute-force path.
     #[divan::bench(
-        consts = [768, 1536],
-        sample_count = 100,
+        consts = [500, 50_000],
+        sample_count = 50,
     )]
-    fn filtered_search_brute_force<const DIM: usize>(bencher: divan::Bencher) {
+    fn filtered_search_brute_force<const CANDIDATES: usize>(bencher: divan::Bencher) {
         let env = setup_lmdb();
         let mut wtxn = env.write_txn().unwrap();
         let db: hannoy::Database<Cosine> = env.create_database(&mut wtxn, None).unwrap();
@@ -153,7 +155,12 @@ mod filtered {
                 (query, candidates)
             })
             .bench_local_values(|(query, candidates)| {
-                reader.nns(10).candidates(&candidates).by_vector(&rtxn, &query).unwrap();
+                reader
+                    .nns(10)
+                    .linear_below(100_000)
+                    .candidates(&candidates)
+                    .by_vector(&rtxn, &query)
+                    .unwrap();
             });
     }
 }
