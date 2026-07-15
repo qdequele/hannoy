@@ -27,8 +27,7 @@ impl UnalignedVectorCodec for f32 {
     /// Creates an unaligned slice of f32 wrapper from a slice of f32.
     /// The slice is already known to be of the right length.
     fn from_vec(vec: Vec<f32>) -> Cow<'static, UnalignedVector<Self>> {
-        let bytes = vec.into_iter().flat_map(|f| f.to_ne_bytes()).collect();
-        Cow::Owned(bytes)
+        Cow::Owned(bytemuck::allocation::pod_collect_to_vec(&vec))
     }
 
     fn to_vec(vec: &UnalignedVector<Self>) -> Vec<f32> {

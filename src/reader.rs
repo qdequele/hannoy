@@ -686,9 +686,9 @@ impl<D: Distance> Reader<D> {
                 break;
             }
 
-            let Some(vector) = self.item_vector(rtxn, item_id)? else { continue };
-            let vector = UnalignedVector::from_vec(vector);
-            let item = Item { header: D::new_header(&vector), vector };
+            // Zero-copy read: the stored item already carries its header
+            // (e.g. the norm), so no re-encoding or norm recomputation is needed.
+            let Some(item) = get_item(self.database, self.index, rtxn, item_id)? else { continue };
             let distance = D::distance(&item, query);
 
             // We make sure we maintain the number of items
@@ -823,9 +823,10 @@ impl<D: Distance> Reader<D> {
             return Ok(None);
         }
 
-        let Some(vector) = self.item_vector(rtxn, item)? else { return Ok(None) };
-        let vector = UnalignedVector::from_vec(vector);
-        let query = Item { header: D::new_header(&vector), vector };
+        // Zero-copy read: reuse the stored item and its header as the query.
+        let Some(query) = get_item(self.database, self.index, rtxn, item)? else {
+            return Ok(None);
+        };
 
         // If the number of candidates is less than a given threshold, perform linear search
         if let Some(candidates) = opt.candidates.filter(|_| self.should_linear_scan(opt)) {
