@@ -82,6 +82,21 @@ mirroring the existing `Cosine` one.
   the larger "inline codes + rerank" roadmap item.
 - Meilisearch-side wiring.
 
+## Measured results (Apple Silicon, divan, 2026-07-16)
+
+- Kernel (cache-hot): f32 dot 83ns/104ns median at 768/1536 dims; SQ8 dot
+  17ns/29ns — **~3.5–4.8×**. Note: on Apple Silicon the auto-vectorized
+  scalar i8 path matches hand-SDOT (both load-throughput-bound); the asm
+  guarantees SDOT on Neoverse cores where auto-vectorization and load
+  bandwidth differ.
+- End-to-end search (50k items, top-10, median): 512d 2.23→1.48ms
+  (**1.51×**), 768d 2.23→1.68ms (**1.33×**), 1536d 2.95→1.88ms (**1.57×**) —
+  fully cache-resident, so the 4× memory-traffic reduction is mostly unused;
+  expect a larger gap on disk-bound Graviton workloads.
+- recall@10 vs exact f32 scan: **0.94** (1k items, 256d, ef_search 50; test
+  gate ≥ 0.90).
+- All 72 tests pass; scalar and SDOT paths bit-identical by test.
+
 ## Risks
 
 - Recall loss vs f32: expected small (SQ8 is near-lossless for cosine at
